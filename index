@@ -1,0 +1,463 @@
+import React, { useState, useEffect } from 'react';
+import { 
+  MessageSquare, 
+  History, 
+  Send, 
+  Trash2, 
+  User, 
+  CheckCircle, 
+  AlertCircle,
+  Clock,
+  BookOpen,
+  Sparkles,
+  Copy,
+  Check,
+  ChevronRight,
+  FileText,
+  Home,
+  ClipboardCheck,
+  FileSearch,
+  Upload,
+  FileUp,
+  Loader2,
+  X,
+  LayoutDashboard
+} from 'lucide-react';
+
+const apiKey = ""; // Environment menyediakan kunci ini secara otomatis
+
+const App = () => {
+  const [view, setView] = useState('home'); // home, diskusi, tugas
+  const [activeId, setActiveId] = useState(1);
+  
+  // State Input
+  const [topic, setTopic] = useState(''); // Untuk Diskusi
+  const [pedoman, setPedoman] = useState(''); // Untuk Tugas
+  const [soal, setSoal] = useState(''); // Untuk Tugas
+  const [bulkText, setBulkText] = useState(''); // Untuk Jawaban Mahasiswa (Manual/Extracted)
+  
+  const [isProcessing, setIsProcessing] = useState(false);
+  const [uploadLoading, setUploadLoading] = useState(false);
+  const [error, setError] = useState(null);
+  const [copiedId, setCopiedId] = useState(null);
+  
+  // Data Store
+  const [diskusiData, setDiskusiData] = useState({
+    1: { results: [] }, 2: { results: [] }, 3: { results: [] }, 4: { results: [] },
+    5: { results: [] }, 6: { results: [] }, 7: { results: [] }, 8: { results: [] },
+  });
+
+  const [tugasData, setTugasData] = useState({
+    1: { results: [] }, 2: { results: [] }, 3: { results: [] }
+  });
+
+  const currentData = view === 'diskusi' ? diskusiData[activeId] : tugasData[activeId];
+
+  // Memuat library pendukung file secara dinamis
+  useEffect(() => {
+    const loadScripts = async () => {
+      if (!window.pdfjsLib) {
+        const scriptPdf = document.createElement('script');
+        scriptPdf.src = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.4.120/pdf.min.js';
+        document.head.appendChild(scriptPdf);
+      }
+      if (!window.mammoth) {
+        const scriptWord = document.createElement('script');
+        scriptWord.src = 'https://cdnjs.cloudflare.com/ajax/libs/mammoth/1.6.0/mammoth.browser.min.js';
+        document.head.appendChild(scriptWord);
+      }
+    };
+    loadScripts();
+  }, []);
+
+  const extractTextFromFile = async (file) => {
+    const extension = file.name.split('.').pop().toLowerCase();
+    if (extension === 'txt') return await file.text();
+    
+    if (extension === 'pdf') {
+      const arrayBuffer = await file.arrayBuffer();
+      const pdf = await window.pdfjsLib.getDocument({ data: arrayBuffer }).promise;
+      let fullText = "";
+      for (let i = 1; i <= pdf.numPages; i++) {
+        const page = await pdf.getPage(i);
+        const textContent = await page.getTextContent();
+        fullText += textContent.items.map(item => item.str).join(" ") + "\n";
+      }
+      return fullText;
+    }
+
+    if (extension === 'docx' || extension === 'doc') {
+      const arrayBuffer = await file.arrayBuffer();
+      const result = await window.mammoth.extractRawText({ arrayBuffer });
+      return result.value;
+    }
+    throw new Error("Format file tidak didukung.");
+  };
+
+  const handleFileUpload = async (e, target) => {
+    const files = Array.from(e.target.files);
+    if (!files.length) return;
+
+    setUploadLoading(true);
+    setError(null);
+    try {
+      let combinedText = "";
+      for (const file of files) {
+        const extracted = await extractTextFromFile(file);
+        combinedText += `\n--- SOURCE: ${file.name} ---\n${extracted}\n`;
+      }
+      if (target === 'pedoman') setPedoman(prev => prev + combinedText);
+      else if (target === 'soal') setSoal(prev => prev + combinedText);
+      else if (target === 'jawaban') setBulkText(prev => prev + combinedText);
+    } catch (err) {
+      setError("Gagal membaca file: " + err.message);
+    } finally {
+      setUploadLoading(false);
+      e.target.value = null;
+    }
+  };
+
+  const handleCopy = (text, id) => {
+    const textArea = document.createElement("textarea");
+    textArea.value = text;
+    document.body.appendChild(textArea);
+    textArea.select();
+    document.execCommand('copy');
+    setCopiedId(id);
+    setTimeout(() => setCopiedId(null), 2000);
+    document.body.removeChild(textArea);
+  };
+
+  const callGemini = async (prompt) => {
+    let retries = 0;
+    const maxRetries = 5;
+    while (retries <= maxRetries) {
+      try {
+        const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${apiKey}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            contents: [{ parts: [{ text: prompt }] }],
+            generationConfig: {
+              responseMimeType: "application/json",
+              responseSchema: {
+                type: "OBJECT",
+                properties: {
+                  students: {
+                    type: "ARRAY",
+                    items: {
+                      type: "OBJECT",
+                      properties: {
+                        name: { type: "STRING" },
+                        originalAnswer: { type: "STRING" },
+                        score: { type: "NUMBER" },
+                        feedback: { type: "STRING" }
+                      },
+                      required: ["name", "originalAnswer", "score", "feedback"]
+                    }
+                  }
+                }
+              }
+            }
+          })
+        });
+        if (!response.ok) throw new Error('API Error');
+        const data = await response.json();
+        return JSON.parse(data.candidates?.[0]?.content?.parts?.[0]?.text);
+      } catch (err) {
+        if (retries === maxRetries) throw err;
+        await new Promise(resolve => setTimeout(resolve, Math.pow(2, retries) * 1000));
+        retries++;
+      }
+    }
+  };
+
+  const processAnalysis = async () => {
+    if (view === 'diskusi' && (!topic.trim() || !bulkText.trim())) {
+      setError("Mohon masukkan topik dan jawaban mahasiswa.");
+      return;
+    }
+    if (view === 'tugas' && (!pedoman.trim() || !soal.trim() || !bulkText.trim())) {
+      setError("Mohon masukkan Pedoman Penilaian, Soal, dan Jawaban Mahasiswa.");
+      return;
+    }
+
+    setIsProcessing(true);
+    setError(null);
+
+    const prompt = view === 'diskusi' ? `
+      Tugas: Nilai Diskusi Mahasiswa UT.
+      Topik: "${topic}"
+      Jawaban: "${bulkText}"
+      Instruksi: Nilai 0 jika plagiasi/mirip teman sebelumnya, 10 jika OOT, 80-100 jika relevan.
+      Feedback: Gunakan "Saudara", panggil Mas/Mbak [Nama Singkat] di tengah/akhir kalimat secara natural. JANGAN sapa nama di awal. Jangan sapa waktu. Bahasa ramah dan konstruktif. Maksimal 150 kata. Akhiri dengan semangat.
+    ` : `
+      Tugas: Nilai Tugas Mahasiswa UT.
+      Pedoman Penilaian: "${pedoman}"
+      Soal Tugas: "${soal}"
+      Jawaban Mahasiswa: "${bulkText}"
+      Instruksi Penilaian:
+      1. Ekstrak nama mahasiswa. Bandingkan dengan rubrik/pedoman.
+      2. Skor 0 jika plagiasi, 10 jika tidak nyambung, 80-100 jika sesuai pedoman.
+      3. Feedback: JANGAN sapa waktu. JANGAN panggil nama di awal. Gunakan "Saudara". Sapa Mas/Mbak [Nama Singkat] di tengah/akhir kalimat. Berikan ulasan membangun mengenai kelebihan dan kekurangan. Maksimal 150 kata.
+    `;
+
+    try {
+      const result = await callGemini(prompt);
+      if (result && result.students) {
+        const resultsWithIds = result.students.map(s => ({ ...s, id: crypto.randomUUID() }));
+        if (view === 'diskusi') {
+          setDiskusiData(prev => ({
+            ...prev,
+            [activeId]: { results: [...resultsWithIds, ...prev[activeId].results] }
+          }));
+        } else {
+          setTugasData(prev => ({
+            ...prev,
+            [activeId]: { results: [...resultsWithIds, ...prev[activeId].results] }
+          }));
+        }
+        setBulkText('');
+      }
+    } catch (err) {
+      setError("Gagal memproses penilaian. Coba lagi.");
+    } finally {
+      setIsProcessing(false);
+    }
+  };
+
+  const clearResults = () => {
+    if (confirm("Hapus semua riwayat penilaian di halaman ini?")) {
+      if (view === 'diskusi') setDiskusiData(prev => ({ ...prev, [activeId]: { results: [] } }));
+      else setTugasData(prev => ({ ...prev, [activeId]: { results: [] } }));
+    }
+  };
+
+  if (view === 'home') {
+    return (
+      <div className="min-h-screen bg-slate-50 flex flex-col items-center justify-center p-6 text-center">
+        <div className="mb-12 animate-in fade-in slide-in-from-bottom-4 duration-700">
+          <div className="flex justify-center mb-6">
+            <div className="p-5 bg-blue-600 rounded-[2.5rem] shadow-2xl shadow-blue-200">
+              <Sparkles size={48} className="text-white" />
+            </div>
+          </div>
+          <h1 className="text-6xl font-black text-blue-900 tracking-tighter">AUtuTOn</h1>
+          <p className="text-slate-500 mt-3 font-medium text-lg italic">Asisten Pintar untuk Tutor Online UT</p>
+          <div className="mt-4 text-[11px] font-bold text-blue-500 uppercase tracking-widest bg-blue-50 inline-block px-5 py-1.5 rounded-full border border-blue-100">
+            by @burhanhanu
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-8 w-full max-w-4xl">
+          <button onClick={() => { setView('diskusi'); setActiveId(1); setError(null); setBulkText(''); setTopic(''); }}
+            className="group bg-white p-10 rounded-[3rem] border border-slate-100 shadow-xl hover:shadow-blue-200/40 hover:border-blue-500 transition-all text-left">
+            <div className="w-16 h-16 bg-blue-50 rounded-2xl flex items-center justify-center mb-6 group-hover:bg-blue-600 group-hover:text-white transition-colors">
+              <MessageSquare size={32} className="text-blue-600 group-hover:text-white" />
+            </div>
+            <h3 className="text-2xl font-black text-slate-800 tracking-tight">Penilaian Diskusi</h3>
+            <p className="text-slate-500 mt-2 text-sm leading-relaxed">Input teks manual untuk penilaian forum diskusi mingguan (1-8).</p>
+            <div className="mt-8 flex items-center text-blue-600 font-bold text-sm uppercase tracking-widest">
+              Mulai Input <ChevronRight size={16} className="ml-1 group-hover:translate-x-1 transition-transform" />
+            </div>
+          </button>
+
+          <button onClick={() => { setView('tugas'); setActiveId(1); setError(null); setBulkText(''); setPedoman(''); setSoal(''); }}
+            className="group bg-white p-10 rounded-[3rem] border border-slate-100 shadow-xl hover:shadow-blue-200/40 hover:border-blue-500 transition-all text-left">
+            <div className="w-16 h-16 bg-blue-50 rounded-2xl flex items-center justify-center mb-6 group-hover:bg-blue-600 group-hover:text-white transition-colors">
+              <FileText size={32} className="text-blue-600 group-hover:text-white" />
+            </div>
+            <h3 className="text-2xl font-black text-slate-800 tracking-tight">Penilaian Tugas</h3>
+            <p className="text-slate-500 mt-2 text-sm leading-relaxed">Unggah file Pedoman & Jawaban untuk koreksi tugas utama (1-3).</p>
+            <div className="mt-8 flex items-center text-blue-600 font-bold text-sm uppercase tracking-widest">
+              Unggah File <ChevronRight size={16} className="ml-1 group-hover:translate-x-1 transition-transform" />
+            </div>
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex h-screen bg-slate-50 font-sans text-slate-800 overflow-hidden">
+      <aside className="w-72 bg-blue-900 text-white flex flex-col shadow-xl z-10">
+        <div className="p-6 border-b border-blue-800 flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <Sparkles className="text-yellow-400" size={20} />
+            <h1 className="text-xl font-black tracking-tighter uppercase leading-none">AUtuTOn</h1>
+          </div>
+          <button onClick={() => setView('home')} className="p-2 hover:bg-blue-800 rounded-lg transition-colors text-blue-300 hover:text-white">
+            <Home size={18} />
+          </button>
+        </div>
+        
+        <nav className="flex-1 overflow-y-auto py-4 custom-scrollbar">
+          <div className="px-6 mb-6">
+             <div className="bg-blue-950/40 rounded-2xl p-1 flex">
+                <button onClick={() => { setView('diskusi'); setActiveId(1); setError(null); }}
+                  className={`flex-1 py-2 text-[10px] font-black uppercase tracking-widest rounded-xl transition-all ${view === 'diskusi' ? 'bg-white text-blue-900 shadow-sm' : 'text-blue-300 hover:text-white'}`}>Diskusi</button>
+                <button onClick={() => { setView('tugas'); setActiveId(1); setError(null); }}
+                  className={`flex-1 py-2 text-[10px] font-black uppercase tracking-widest rounded-xl transition-all ${view === 'tugas' ? 'bg-white text-blue-900 shadow-sm' : 'text-blue-300 hover:text-white'}`}>Tugas</button>
+             </div>
+          </div>
+
+          <p className="px-6 text-[10px] font-bold text-blue-400 uppercase tracking-widest mb-4 opacity-50">
+            {view === 'diskusi' ? 'Daftar Sesi Diskusi' : 'Daftar Tugas Utama'}
+          </p>
+          {(view === 'diskusi' ? [1,2,3,4,5,6,7,8] : [1,2,3]).map((num) => (
+            <button key={num} onClick={() => { setActiveId(num); setError(null); }}
+              className={`w-full flex items-center gap-3 px-6 py-4 transition-all relative ${activeId === num ? 'bg-blue-800 text-white font-bold' : 'text-blue-100 hover:bg-blue-800/40'}`}>
+              {activeId === num && <div className="absolute left-0 top-0 bottom-0 w-1.5 bg-yellow-400" />}
+              {view === 'diskusi' ? <MessageSquare size={16} /> : <FileText size={16} />}
+              <span className="text-sm">{view === 'diskusi' ? 'Sesi ' : 'Tugas '} {num}</span>
+              {currentData.results.length > 0 && activeId !== num && (
+                <span className="ml-auto w-2 h-2 bg-green-400 rounded-full animate-pulse" />
+              )}
+            </button>
+          ))}
+        </nav>
+        <div className="p-6 bg-blue-950/40 border-t border-blue-800/20 text-[10px] text-center text-blue-400 font-bold uppercase tracking-widest">@burhanhanu</div>
+      </aside>
+
+      <div className="flex-1 flex flex-col min-w-0">
+        <header className="bg-white border-b p-6 flex justify-between items-center shadow-sm">
+          <div className="flex items-center gap-4">
+            <div className="p-3 bg-blue-50 rounded-2xl text-blue-600 border border-blue-100">
+              {view === 'diskusi' ? <MessageSquare size={24} /> : <FileText size={24} />}
+            </div>
+            <div>
+              <h2 className="text-xl font-black text-blue-900 leading-none capitalize tracking-tight">{view} {activeId}</h2>
+              <p className="text-[10px] font-bold text-slate-400 uppercase mt-1.5 tracking-widest italic">{view === 'diskusi' ? 'Input Teks Manual' : 'Metode Ekstraksi File'}</p>
+            </div>
+          </div>
+          <div className="flex items-center gap-4">
+            <button onClick={clearResults} className="p-2.5 text-slate-300 hover:text-red-500 hover:bg-red-50 rounded-xl transition-all"><Trash2 size={20} /></button>
+            <div className="w-10 h-10 bg-blue-50 rounded-2xl flex items-center justify-center text-blue-600 border border-blue-100 shadow-sm"><User size={20} /></div>
+          </div>
+        </header>
+
+        <main className="flex-1 overflow-y-auto p-8 space-y-8 custom-scrollbar">
+          <div className="bg-white rounded-[2.5rem] shadow-sm border border-slate-100 p-10 animate-in fade-in duration-500">
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-8">
+              {view === 'diskusi' ? (
+                <div className="lg:col-span-1 space-y-4">
+                  <label className="text-[10px] font-black text-blue-900 uppercase tracking-[0.2em] flex items-center gap-2 px-1">
+                    <BookOpen size={14} /> Topik Diskusi
+                  </label>
+                  <textarea className="w-full p-6 border border-slate-100 bg-slate-50/50 rounded-[2rem] focus:ring-4 focus:ring-blue-100 focus:bg-white outline-none transition-all min-h-[160px] text-sm leading-relaxed"
+                    placeholder="Masukkan pertanyaan atau topik diskusi..." value={topic} onChange={(e) => setTopic(e.target.value)} />
+                </div>
+              ) : (
+                <>
+                  <div className="space-y-4">
+                    <div className="flex justify-between items-center px-1">
+                      <label className="text-[10px] font-black text-blue-900 uppercase tracking-[0.2em] flex items-center gap-2"><ClipboardCheck size={14} /> Pedoman Penilaian</label>
+                      <label className="cursor-pointer text-[10px] font-bold text-blue-500 hover:text-blue-700 bg-blue-50 px-2 py-1 rounded-lg transition-colors"><Upload size={12} className="inline mr-1"/> Unggah File
+                        <input type="file" className="hidden" accept=".pdf,.docx,.doc,.txt" onChange={(e) => handleFileUpload(e, 'pedoman')} /></label>
+                    </div>
+                    <textarea className="w-full p-5 border border-slate-100 bg-slate-50/50 rounded-[2rem] focus:ring-4 focus:ring-blue-100 focus:bg-white outline-none transition-all min-h-[160px] text-sm"
+                      placeholder="Input pedoman (rubrik) penilaian..." value={pedoman} onChange={(e) => setPedoman(e.target.value)} />
+                  </div>
+                  <div className="space-y-4">
+                    <div className="flex justify-between items-center px-1">
+                      <label className="text-[10px] font-black text-blue-900 uppercase tracking-[0.2em] flex items-center gap-2"><FileSearch size={14} /> Soal Tugas</label>
+                      <label className="cursor-pointer text-[10px] font-bold text-blue-500 hover:text-blue-700 bg-blue-50 px-2 py-1 rounded-lg transition-colors"><Upload size={12} className="inline mr-1"/> Unggah File
+                        <input type="file" className="hidden" accept=".pdf,.docx,.doc,.txt" onChange={(e) => handleFileUpload(e, 'soal')} /></label>
+                    </div>
+                    <textarea className="w-full p-5 border border-slate-100 bg-slate-50/50 rounded-[2rem] focus:ring-4 focus:ring-blue-100 focus:bg-white outline-none transition-all min-h-[160px] text-sm"
+                      placeholder="Input soal tugas..." value={soal} onChange={(e) => setSoal(e.target.value)} />
+                  </div>
+                </>
+              )}
+              <div className={view === 'diskusi' ? "lg:col-span-1 space-y-4" : "lg:col-span-2 space-y-4"}>
+                <div className="flex justify-between items-center px-1">
+                  <label className="text-[10px] font-black text-blue-900 uppercase tracking-[0.2em] flex items-center gap-2">
+                    <LayoutDashboard size={14} /> Jawaban Mahasiswa (Bulk)
+                  </label>
+                  {view === 'tugas' && (
+                    <label className="cursor-pointer text-[10px] font-bold text-blue-500 hover:text-blue-700 bg-blue-50 px-2 py-1 rounded-lg transition-colors"><FileUp size={12} className="inline mr-1"/> Unggah Banyak File
+                      <input type="file" className="hidden" multiple accept=".pdf,.docx,.doc,.txt" onChange={(e) => handleFileUpload(e, 'jawaban')} /></label>
+                  )}
+                </div>
+                <div className="relative">
+                  <textarea className="w-full p-6 border border-slate-100 bg-slate-50/50 rounded-[2rem] focus:ring-4 focus:ring-blue-100 focus:bg-white outline-none transition-all min-h-[160px] text-sm leading-relaxed shadow-inner"
+                    placeholder={view === 'diskusi' ? "Tempelkan hasil copas massal jawaban diskusi mahasiswa..." : "Tempel teks atau unggah banyak file sekaligus..."}
+                    value={bulkText} onChange={(e) => setBulkText(e.target.value)} />
+                  {uploadLoading && (
+                    <div className="absolute inset-0 bg-white/60 backdrop-blur-[2px] rounded-[2rem] flex items-center justify-center flex-col gap-2">
+                      <Loader2 className="animate-spin text-blue-600" size={32} />
+                      <span className="text-[10px] font-black text-blue-800 tracking-[0.2em]">EKSTRAKSI...</span>
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            {error && <div className="mt-6 p-4 bg-red-50 text-red-600 rounded-2xl flex items-center gap-3 text-xs font-bold border border-red-100"><AlertCircle size={16} /> {error}</div>}
+
+            <div className="mt-10 flex justify-center">
+              <button onClick={processAnalysis} disabled={isProcessing || uploadLoading}
+                className={`flex items-center gap-4 px-16 py-5 rounded-full font-black text-xs uppercase tracking-[0.3em] transition-all shadow-2xl active:scale-95 ${(isProcessing || uploadLoading) ? 'bg-slate-200 text-slate-400 cursor-not-allowed shadow-none' : 'bg-blue-600 hover:bg-blue-700 text-white shadow-blue-200/50'}`}>
+                {isProcessing ? <><Loader2 className="animate-spin" size={20} /> Menganalisis...</> : <><Send size={18} /> Mulai Penilaian {view}</>}
+              </button>
+            </div>
+          </div>
+
+          <div className="space-y-8 pb-20">
+            <div className="flex items-center justify-between px-4">
+              <h3 className="text-lg font-black text-blue-900 flex items-center gap-3 uppercase"><History size={22} className="text-blue-500" /> Riwayat Penilaian</h3>
+              <span className="text-[10px] font-black text-slate-400 bg-white border border-slate-100 px-4 py-2 rounded-xl uppercase tracking-widest">TOTAL: {currentData.results.length} DATA</span>
+            </div>
+
+            {currentData.results.length === 0 ? (
+              <div className="bg-white border-2 border-dashed border-slate-200 rounded-[3rem] p-24 text-center text-slate-400">
+                <div className="w-20 h-20 bg-slate-50 rounded-full flex items-center justify-center mx-auto mb-4"><Clock size={40} className="opacity-20" /></div>
+                <p className="font-black text-[10px] uppercase tracking-widest">Belum Ada Data Penilaian</p>
+              </div>
+            ) : (
+              <div className="space-y-8 animate-in fade-in duration-500">
+                {currentData.results.map((item) => (
+                  <div key={item.id} className="bg-white rounded-[3rem] border border-slate-100 overflow-hidden shadow-sm hover:shadow-2xl transition-all duration-500 group">
+                    <div className="p-10 flex flex-col lg:flex-row gap-12">
+                      <div className="lg:w-64 space-y-6">
+                        <div className="flex items-center gap-4">
+                          <div className="w-14 h-14 bg-[#1e3a8a] rounded-2xl flex items-center justify-center text-white font-black text-xl shadow-lg">{item.name.charAt(0)}</div>
+                          <div className="min-w-0"><p className="font-black text-blue-950 truncate leading-tight tracking-tight">{item.name}</p><p className="text-[9px] text-slate-400 font-bold uppercase tracking-widest mt-1">Mahasiswa UT</p></div>
+                        </div>
+                        <div className="bg-slate-50/50 rounded-[2.5rem] p-6 text-center border border-slate-100 shadow-inner">
+                          <p className="text-[9px] text-slate-400 font-black mb-1 uppercase tracking-widest">Skor Akhir</p>
+                          <p className={`text-6xl font-black ${item.score === 0 ? 'text-red-500' : 'text-[#1e3a8a]'}`}>{item.score}</p>
+                        </div>
+                      </div>
+                      <div className="flex-1 space-y-6">
+                        <div className="flex items-center justify-between">
+                          <div className="flex items-center gap-2 px-3 py-1.5 bg-green-50 text-green-700 rounded-lg text-[10px] font-black uppercase tracking-widest border border-green-100"><CheckCircle size={14} /> Review Konstruktif</div>
+                          <div className="flex gap-2">
+                            <button onClick={() => handleCopy(item.feedback, item.id)}
+                              className={`flex items-center gap-2 px-6 py-2 rounded-full text-[10px] font-black uppercase tracking-widest transition-all shadow-md active:scale-95 ${copiedId === item.id ? 'bg-green-600 text-white' : 'bg-blue-600 text-white hover:bg-blue-700'}`}>
+                              {copiedId === item.id ? <><Check size={14} /> Tersalin</> : <><Copy size={14} /> Salin</>}
+                            </button>
+                            <button onClick={() => {
+                              if (view === 'diskusi') setDiskusiData(prev => ({ ...prev, [activeId]: { results: prev[activeId].results.filter(r => r.id !== item.id) } }));
+                              else setTugasData(prev => ({ ...prev, [activeId]: { results: prev[activeId].results.filter(r => r.id !== item.id) } }));
+                            }} className="p-2 text-slate-300 hover:text-red-500 hover:bg-red-50 rounded-xl transition-all"><Trash2 size={18} /></button>
+                          </div>
+                        </div>
+                        <div className="p-8 bg-blue-50/20 rounded-[2rem] italic text-base text-slate-700 leading-relaxed relative border border-blue-100/30 group-hover:bg-blue-50/40 transition-all shadow-inner">
+                          "{item.feedback}"
+                          <div className="absolute -bottom-4 -right-4 text-blue-100 opacity-20 pointer-events-none group-hover:scale-110 transition-transform duration-700"><Sparkles size={100} fill="currentColor" /></div>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </main>
+      </div>
+    </div>
+  );
+};
+
+export default App;
